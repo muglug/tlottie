@@ -313,6 +313,7 @@ pub unsafe extern "C" fn tlottie_render_alpha8_with_options(
       antialias: antialias != 0,
       curve_tolerance,
       alpha_only: true,
+      ..RenderOptions::default()
     },
   ) {
     Ok(()) => 0,

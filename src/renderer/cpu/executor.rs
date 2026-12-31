@@ -366,7 +366,7 @@ pub(crate) fn render_pooled(composition: &Composition, scratch: &mut RenderScrat
   let cells = scratch.take_cells(width as usize, height as usize);
   let mut canvas = Canvas::with_raster(buf, width as usize, height as usize, raster, cells, options.antialias);
   if !options.clear {
-    canvas.dirty.mark_row(0, 0, 1);
+    canvas.over_content = true;
   }
   let ctx = RenderCtx {
     comp: composition,

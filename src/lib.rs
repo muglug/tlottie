@@ -67,6 +67,7 @@ pub use error::{Error, JsonErrorKind, Limit, Result};
 pub use limits::Limits;
 pub use model::Composition;
 pub use renderer::options::RenderOptions;
+pub use renderer::rect::PixelRect;
 
 impl Composition {
   /// Parses a Lottie composition from raw JSON bytes.

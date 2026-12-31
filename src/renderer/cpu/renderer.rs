@@ -23,6 +23,10 @@ pub struct CPURenderer {
   pub(super) antialias: bool,
   pub(super) alpha_only: bool,
   pub(super) bitmap_dirty: bool,
+  /// Every pixel the last call drew ([`Self::drawn`]).
+  pub(super) drawn: super::executor::DirtyBox,
+  /// Size of the last call's buffer, if that is clear outside `drawn`.
+  pub(super) clear_outside: Option<(usize, usize)>,
   pub(super) solid_repeat: super::backend::SolidRepeat,
   pub(super) surfaces: Vec<super::mapped_surface::Surface>,
   pub(super) surface_dirty: Vec<super::executor::DirtyBox>,
@@ -42,6 +46,7 @@ struct StaticBitmap {
   height: u32,
   options: crate::RenderOptions,
   pixels: Vec<u32>,
+  drawn: super::executor::DirtyBox,
 }
 
 impl CPURenderer {
@@ -57,6 +62,8 @@ impl CPURenderer {
       antialias: true,
       alpha_only: false,
       bitmap_dirty: false,
+      drawn: super::executor::DirtyBox::empty(),
+      clear_outside: None,
       solid_repeat: Default::default(),
       surfaces: Vec::new(),
       surface_dirty: Vec::new(),
@@ -81,6 +88,8 @@ impl CPURenderer {
       antialias: true,
       alpha_only: false,
       bitmap_dirty: false,
+      drawn: super::executor::DirtyBox::empty(),
+      clear_outside: None,
       solid_repeat: Default::default(),
       surfaces: Vec::new(),
       surface_dirty: Vec::new(),
@@ -98,26 +107,85 @@ impl CPURenderer {
     &self.comp
   }
 
+  /// The box of the pixels that the last call drew on, for a host that
+  /// converts or uploads no more than that. Outside it that call left the
+  /// buffer clear, or as it was without [`crate::RenderOptions::clear`].
+  ///
+  /// It can be larger than what shows, never smaller. Empty when nothing was
+  /// drawn, before the first call and after one that failed. A copy kept from
+  /// frame to frame changes in this box and in the one of the frame before.
+  pub fn drawn(&self) -> crate::PixelRect {
+    self.drawn.rect()
+  }
+
+  /// Gets `target` ready for a frame, and forgets what the last call drew.
+  pub(super) fn clear<T: Copy + Default>(&mut self, target: &mut [T], width: usize, height: usize, options: crate::RenderOptions) {
+    if options.clear {
+      if options.same_buffer && self.clear_outside == Some((width, height)) {
+        if let Some(rows) = target.get_mut(self.drawn.rows(width)) {
+          rows.fill(T::default());
+        }
+      } else {
+        target.fill(T::default());
+      }
+    }
+    self.drawn = super::executor::DirtyBox::empty();
+    self.clear_outside = options.clear.then_some((width, height));
+  }
+
+  fn forget_drawn(&mut self) {
+    self.drawn = super::executor::DirtyBox::empty();
+    self.clear_outside = None;
+  }
+
   /// Renders a frame with explicit [`crate::RenderOptions`].
   ///
   /// Resource limits can interrupt a frame with [`crate::Error::LimitExceeded`].
   /// Discard the partially rendered output on error; the renderer remains usable.
   pub fn render(&mut self, frame: f32, pixels: &mut [u32], width: u32, height: u32, options: crate::RenderOptions) -> Result<()> {
+    #[cfg(test)]
+    let before = (!options.clear).then(|| pixels.to_vec());
+    let result = self.render_frame(frame, pixels, width, height, options);
+    if result.is_err() {
+      self.forget_drawn();
+    }
+    #[cfg(test)]
+    if result.is_ok() {
+      assert_drawn_holds_changes(self.drawn(), pixels, before.as_deref(), width, height);
+    }
+    result
+  }
+
+  pub(super) fn render_frame(&mut self, frame: f32, pixels: &mut [u32], width: u32, height: u32, options: crate::RenderOptions) -> Result<()> {
     crate::renderer::frame::budget::canvas_size(width, height)?;
     if !self.model_validated {
       crate::renderer::frame::budget::validate_model(&self.comp)?;
       self.model_validated = true;
     }
     if options.clear && self.comp.is_static() {
-      if let Some(cached) = &self.static_bitmap {
-        if cached.width == width && cached.height == height && cached.options == options {
+      if let Some(cached) = self.static_bitmap.take() {
+        // How the buffer is cleared doesn't change the picture.
+        let picture = crate::RenderOptions { same_buffer: false, ..options };
+        if cached.width == width && cached.height == height && cached.options == picture {
           let Some(target) = pixels.get_mut(..cached.pixels.len()) else {
             return Err(crate::Error::InvalidLottie {
               offset: 0,
               what: "pixel buffer too small",
             });
           };
-          target.copy_from_slice(&cached.pixels);
+          let size = (width as usize, height as usize);
+          if options.same_buffer && self.clear_outside == Some(size) {
+            self.clear(target, size.0, size.1, options);
+            let rows = cached.drawn.rows(size.0);
+            if let (Some(rows), Some(source)) = (target.get_mut(rows.clone()), cached.pixels.get(rows)) {
+              rows.copy_from_slice(source);
+            }
+          } else {
+            target.copy_from_slice(&cached.pixels);
+            self.clear_outside = Some(size);
+          }
+          self.drawn = cached.drawn;
+          self.static_bitmap = Some(cached);
           return Ok(());
         }
       }
@@ -144,7 +212,8 @@ impl CPURenderer {
         self.static_bitmap = Some(StaticBitmap {
           width,
           height,
-          options,
+          options: crate::RenderOptions { same_buffer: false, ..options },
+          drawn: self.drawn,
           pixels: {
             let mut cached = Vec::new();
             if cached.try_reserve_exact(pixel_count).is_err() {
@@ -165,7 +234,21 @@ impl CPURenderer {
 
   /// Renders a frame directly into a one-byte-per-pixel alpha mask.
   /// Discard the output on error, as with [`Self::render`].
-  pub fn render_alpha8(&mut self, frame: f32, alpha: &mut [u8], width: u32, height: u32, mut options: crate::RenderOptions) -> Result<()> {
+  pub fn render_alpha8(&mut self, frame: f32, alpha: &mut [u8], width: u32, height: u32, options: crate::RenderOptions) -> Result<()> {
+    #[cfg(test)]
+    let before = (!options.clear).then(|| alpha.to_vec());
+    let result = self.render_alpha8_frame(frame, alpha, width, height, options);
+    if result.is_err() {
+      self.forget_drawn();
+    }
+    #[cfg(test)]
+    if result.is_ok() {
+      assert_drawn_holds_changes(self.drawn(), alpha, before.as_deref(), width, height);
+    }
+    result
+  }
+
+  fn render_alpha8_frame(&mut self, frame: f32, alpha: &mut [u8], width: u32, height: u32, mut options: crate::RenderOptions) -> Result<()> {
     crate::renderer::frame::budget::canvas_size(width, height)?;
     if !self.model_validated {
       crate::renderer::frame::budget::validate_model(&self.comp)?;
@@ -200,7 +283,14 @@ impl CPURenderer {
         return Err(crate::Error::LimitExceeded(crate::Limit::RenderMemory));
       }
       color.resize(pixel_count, 0);
+      if !options.clear {
+        for (pixel, &alpha) in color.iter_mut().zip(target.iter()) {
+          *pixel = u32::from(alpha) << 24;
+        }
+      }
       options.alpha_only = false;
+      // This isn't the caller's buffer.
+      options.same_buffer = false;
       let result = self.render(frame, &mut color, width, height, options);
       if result.is_ok() {
         for (out, &pixel) in target.iter_mut().zip(&color) {
@@ -215,9 +305,10 @@ impl CPURenderer {
     self.state.cov_cache.frame_tick();
     let composition = alloc::sync::Arc::clone(&self.comp);
     let mut walker = core::mem::take(&mut self.walker);
-    let mut backend = super::alpha_backend::Alpha8Renderer::new(target, width as usize, height as usize, options.antialias, options.clear, &mut self.state);
+    self.clear(target, width as usize, height as usize, options);
+    let mut backend = super::alpha_backend::Alpha8Renderer::new(target, width as usize, height as usize, options.antialias, &mut self.state);
     let result = walker.render_validated(&composition, frame, width, height, options, &mut backend);
-    backend.finish();
+    self.drawn = backend.finish();
     self.walker = walker;
     if result.is_err() {
       self.walker = Default::default();
@@ -235,4 +326,19 @@ fn composition_uses_luma_matte(composition: &Composition) -> bool {
     .iter()
     .chain(composition.assets.iter().flat_map(|asset| asset.layers.iter()))
     .any(|layer| matches!(layer.matte, Some(3 | 4)))
+}
+
+/// Every frame that any test of the crate draws goes through this: no pixel
+/// that isn't what it was, or clear, lies outside the box.
+#[cfg(test)]
+fn assert_drawn_holds_changes<T: Copy + Default + PartialEq>(drawn: crate::PixelRect, pixels: &[T], before: Option<&[T]>, width: u32, height: u32) {
+  let (x0, x1) = (drawn.x as usize, (drawn.x + drawn.width) as usize);
+  let (y0, y1) = (drawn.y as usize, (drawn.y + drawn.height) as usize);
+  assert!(x1 <= width as usize && y1 <= height as usize, "{drawn:?} leaves {width} by {height}");
+  for (y, row) in pixels.chunks_exact(width as usize).take(height as usize).enumerate() {
+    let was = |x: usize| before.map_or(T::default(), |before| before[y * width as usize + x]);
+    let inside = if (y0..y1).contains(&y) { x0..x1 } else { 0..0 };
+    let changed = row.iter().enumerate().find(|&(x, &pixel)| !inside.contains(&x) && pixel != was(x));
+    assert!(changed.is_none(), "({}, {y}) was drawn outside {drawn:?}", changed.map_or(0, |(x, _)| x));
+  }
 }

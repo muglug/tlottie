@@ -99,9 +99,7 @@ impl CPURenderer {
         what: "pixel buffer too small",
       });
     };
-    if options.clear {
-      target.fill(0);
-    }
+    self.clear(target, width as usize, height as usize, options);
     self.width = width as usize;
     self.height = height as usize;
     self.antialias = options.antialias;
@@ -160,12 +158,10 @@ impl CPURenderer {
       None => Canvas::with_retained_rows(pixels, self.width, self.height, self.antialias, dirty_rows),
     };
     canvas.raster_mode = geometry.raster_mode;
-    if destination_dirty {
-      // `Canvas` uses an empty dirty box to select a gradient copy fast
-      // path. It is recreated for each streamed command, so carry the
-      // destination's content state across commands explicitly.
-      canvas.dirty.mark_row(0, 0, 1);
-    }
+    // `Canvas` copies gradients into a destination without content. It is
+    // recreated for each streamed command, so carry the destination's content
+    // state across commands explicitly.
+    canvas.over_content = destination_dirty;
     match (paint, track_rows) {
       (Paint::Solid(solid), true) => canvas.fill_translated::<true>(
         &mut scratch.cov_cache,
@@ -205,6 +201,7 @@ impl CPURenderer {
       dirty.union(draw_dirty);
     } else {
       self.bitmap_dirty |= !draw_dirty.is_empty();
+      self.drawn.union(draw_dirty);
     }
   }
 
@@ -220,7 +217,7 @@ impl CPURenderer {
         let width = self.width;
         composite_over_rows(self.active(), &source, width, &source_rows, source_dirty, opacity);
         if !source_dirty.is_empty() {
-          self.mark_active_dirty(source_dirty, &source_rows);
+          self.mark_active_dirty(source_dirty, &source_rows, None);
         }
         self.state.put_surface_u32(source, self.width, &source_rows);
         self.row_bounds_pool.push(source_rows);
@@ -253,7 +250,9 @@ impl CPURenderer {
         let width = self.width;
         composite_over_rows(self.active(), &target, width, &target_rows, target_dirty, opacity);
         if !target_dirty.is_empty() {
-          self.mark_active_dirty(target_dirty, &target_rows);
+          // Nothing is left of the target outside a matte that isn't inverted.
+          let within = matches!(kind, 1 | 3).then_some(source_rows.as_slice());
+          self.mark_active_dirty(target_dirty, &target_rows, within);
         }
         self.state.put_surface_u32(target, self.width, &target_rows);
         self.state.put_surface_u32(source, self.width, &source_rows);
@@ -263,18 +262,31 @@ impl CPURenderer {
     }
   }
 
-  fn mark_active_dirty(&mut self, bounds: DirtyBox, rows: &[RowBounds]) {
-    if let Some(dirty) = self.surface_dirty.last_mut() {
-      dirty.union(bounds);
-      if let Some(active_rows) = self.surface_rows.last_mut() {
-        for (active, &source) in active_rows.iter_mut().zip(rows) {
-          if !source.is_empty() {
-            active.mark(source.x0, source.x1.saturating_add(1));
-          }
-        }
+  /// Marks `rows`, which lie in `bounds`, as composited onto the active
+  /// destination; only their part in `within`, if given.
+  fn mark_active_dirty(&mut self, bounds: DirtyBox, rows: &[RowBounds], within: Option<&[RowBounds]>) {
+    let mut active_rows = self.surface_rows.last_mut();
+    let mut marked = DirtyBox::empty();
+    for y in bounds.y0..=bounds.y1 {
+      let Some(&(mut row)) = rows.get(y) else { break };
+      if let Some(within) = within {
+        let Some(limit) = within.get(y) else { break };
+        row.x0 = row.x0.max(limit.x0);
+        row.x1 = row.x1.min(limit.x1);
       }
+      if row.is_empty() {
+        continue;
+      }
+      marked.mark_row(y, row.x0, row.x1.saturating_add(1));
+      if let Some(active) = active_rows.as_deref_mut().and_then(|rows| rows.get_mut(y)) {
+        active.mark(row.x0, row.x1.saturating_add(1));
+      }
+    }
+    if let Some(dirty) = self.surface_dirty.last_mut() {
+      dirty.union(marked);
     } else {
       self.bitmap_dirty = true;
+      self.drawn.union(marked);
     }
   }
 
@@ -787,6 +799,10 @@ fn gradient_map(paint: &GradientPaint) -> GradientMap {
 #[cfg(test)]
 #[path = "tests/pipeline_equivalence.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/drawn.rs"]
+mod drawn_tests;
 
 #[cfg(test)]
 mod solid_repeat_tests {

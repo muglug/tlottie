@@ -36,6 +36,28 @@ impl DirtyBox {
     self.y1 = self.y1.max(y);
   }
 
+  /// The box as public pixel coordinates.
+  pub(crate) fn rect(&self) -> crate::PixelRect {
+    if self.is_empty() {
+      return crate::PixelRect::default();
+    }
+    crate::PixelRect {
+      x: self.x0 as u32,
+      y: self.y0 as u32,
+      width: (self.x1 - self.x0 + 1) as u32,
+      height: (self.y1 - self.y0 + 1) as u32,
+    }
+  }
+
+  /// Where the rows it spans are in a buffer of `width` columns. Whole rows are
+  /// one run, which clears and copies faster than its part of each.
+  pub(crate) fn rows(&self, width: usize) -> core::ops::Range<usize> {
+    if self.is_empty() {
+      return 0..0;
+    }
+    self.y0.saturating_mul(width)..self.y1.saturating_add(1).saturating_mul(width)
+  }
+
   pub(crate) fn union(&mut self, other: DirtyBox) {
     if other.is_empty() {
       return;
@@ -90,6 +112,9 @@ pub(crate) struct Canvas<'a> {
   /// Union of all rows/columns written since creation (fills, gradient
   /// fills, and nested offscreen composites all mark it).
   pub(crate) dirty: DirtyBox,
+  /// The destination had content before this canvas was made, so gradients
+  /// blend over it instead of copying.
+  pub(crate) over_content: bool,
   /// Optional per-row bounds owned by the active offscreen layer. Recording
   /// them while drawing avoids rediscovering sparse bounds from pixels when
   /// the layer is composited.
@@ -125,6 +150,7 @@ impl<'a> Canvas<'a> {
       raster: Some(raster),
       cells: Some(cells),
       dirty: DirtyBox::empty(),
+      over_content: false,
       dirty_rows,
       row_cov: Vec::new(),
       row_ones: Vec::new(),
@@ -142,6 +168,7 @@ impl<'a> Canvas<'a> {
       raster: None,
       cells: None,
       dirty: DirtyBox::empty(),
+      over_content: false,
       dirty_rows,
       row_cov: Vec::new(),
       row_ones: Vec::new(),

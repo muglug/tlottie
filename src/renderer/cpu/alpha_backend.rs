@@ -4,7 +4,7 @@ use crate::model::FillRule;
 use crate::renderer::frame::{Composite, FrameRenderer, Geometry, GradientKind, GradientPaint, Paint, Rule};
 use alloc::vec::Vec;
 
-use super::executor::{mark_row_bounds, RowBounds};
+use super::executor::{mark_row_bounds, DirtyBox, RowBounds};
 use super::executor::{mode_s_wins, pack_span, unpack_span, CovEntry, PlaneData, RenderScratch, SPAN_CAPTURE_MAX};
 
 pub(super) struct Alpha8Renderer<'a> {
@@ -19,13 +19,22 @@ pub(super) struct Alpha8Renderer<'a> {
   mask: Option<Vec<u8>>,
   gradient_row: Vec<u32>,
   gradient_alpha: Vec<u8>,
+  /// Every pixel drawn on `pixels` itself.
+  drawn: DirtyBox,
+}
+
+/// Marks columns `x0..x1` of row `y` in the active layer, or in what is drawn
+/// on the output when there is none.
+fn mark(layer: &mut Option<&mut [RowBounds]>, drawn: &mut DirtyBox, y: usize, x0: usize, x1: usize) {
+  if layer.is_some() {
+    mark_row_bounds(layer, y, x0, x1);
+  } else {
+    drawn.mark_row(y, x0, x1);
+  }
 }
 
 impl<'a> Alpha8Renderer<'a> {
-  pub(super) fn new(pixels: &'a mut [u8], width: usize, height: usize, antialias: bool, clear: bool, state: &'a mut RenderScratch) -> Self {
-    if clear {
-      pixels.fill(0);
-    }
+  pub(super) fn new(pixels: &'a mut [u8], width: usize, height: usize, antialias: bool, state: &'a mut RenderScratch) -> Self {
     Self {
       pixels,
       width,
@@ -38,6 +47,7 @@ impl<'a> Alpha8Renderer<'a> {
       mask: None,
       gradient_row: Vec::new(),
       gradient_alpha: Vec::new(),
+      drawn: DirtyBox::empty(),
     }
   }
 
@@ -56,7 +66,7 @@ impl<'a> Alpha8Renderer<'a> {
     };
 
     if let Some(entry) = self.state.cov_cache.get(key) {
-      let (gradient_row, gradient_alpha) = (&mut self.gradient_row, &mut self.gradient_alpha);
+      let (gradient_row, gradient_alpha, drawn) = (&mut self.gradient_row, &mut self.gradient_alpha, &mut self.drawn);
       let mut dirty_rows = self.surface_rows.last_mut().map(Vec::as_mut_slice);
       let target = match self.surfaces.last_mut() {
         Some(surface) => surface.as_mut_slice(),
@@ -69,7 +79,7 @@ impl<'a> Alpha8Renderer<'a> {
             let (y, x0, len) = (y as usize, x0 as usize, len as usize);
             let start = y.saturating_mul(width).saturating_add(x0);
             if let (Some(row), Some(coverage)) = (target.get_mut(start..start.saturating_add(len)), data.get(offset..offset.saturating_add(len))) {
-              mark_row_bounds(&mut dirty_rows, y, x0, x0 + len);
+              mark(&mut dirty_rows, drawn, y, x0, x0 + len);
               blend_paint(row, coverage, y, x0, paint, uniform_gradient_alpha, gradient_row, gradient_alpha);
             }
             offset = offset.saturating_add(len);
@@ -81,7 +91,7 @@ impl<'a> Alpha8Renderer<'a> {
             let (y, x0, len, coverage) = unpack_span(span);
             let start = y.saturating_mul(width).saturating_add(x0);
             if let Some(row) = target.get_mut(start..start.saturating_add(len)) {
-              mark_row_bounds(&mut dirty_rows, y, x0, x0 + len);
+              mark(&mut dirty_rows, drawn, y, x0, x0 + len);
               blend_uniform_paint(row, coverage, y, x0, paint, uniform_gradient_alpha, gradient_row, gradient_alpha);
             }
           }
@@ -97,7 +107,7 @@ impl<'a> Alpha8Renderer<'a> {
       let capture = self.state.cov_cache.capture_enabled();
       let mut spans = Vec::new();
       let mut capture_overflow = false;
-      let (gradient_row, gradient_alpha) = (&mut self.gradient_row, &mut self.gradient_alpha);
+      let (gradient_row, gradient_alpha, drawn) = (&mut self.gradient_row, &mut self.gradient_alpha, &mut self.drawn);
       let mut dirty_rows = self.surface_rows.last_mut().map(Vec::as_mut_slice);
       let target = match self.surfaces.last_mut() {
         Some(surface) => surface.as_mut_slice(),
@@ -112,7 +122,7 @@ impl<'a> Alpha8Renderer<'a> {
         |y, x0, len, coverage| {
           let start = y.saturating_mul(width).saturating_add(x0);
           if let Some(row) = target.get_mut(start..start.saturating_add(len)) {
-            mark_row_bounds(&mut dirty_rows, y, x0, x0 + len);
+            mark(&mut dirty_rows, drawn, y, x0, x0 + len);
             blend_uniform_paint(row, coverage, y, x0, paint, uniform_gradient_alpha, gradient_row, gradient_alpha);
           }
           if capture {
@@ -142,7 +152,7 @@ impl<'a> Alpha8Renderer<'a> {
     let (row_cap, data_cap) = if self.state.cov_cache.capture_enabled() { raster.capture_capacities() } else { (0, 0) };
     let capture = self.state.cov_cache.capture_enabled() && row_cap.saturating_mul(12).saturating_add(data_cap) <= super::executor::COV_ENTRY_MAX;
     let mut entry = CovEntry::default();
-    let (gradient_row, gradient_alpha) = (&mut self.gradient_row, &mut self.gradient_alpha);
+    let (gradient_row, gradient_alpha, drawn) = (&mut self.gradient_row, &mut self.gradient_alpha, &mut self.drawn);
     let mut dirty_rows = self.surface_rows.last_mut().map(Vec::as_mut_slice);
     let target = match self.surfaces.last_mut() {
       Some(surface) => surface.as_mut_slice(),
@@ -159,7 +169,7 @@ impl<'a> Alpha8Renderer<'a> {
         let Some(row) = target.get_mut(start..start.saturating_add(coverage.len())) else {
           return;
         };
-        mark_row_bounds(&mut dirty_rows, y, x0, x0 + coverage.len());
+        mark(&mut dirty_rows, drawn, y, x0, x0 + coverage.len());
         blend_paint(row, coverage, y, x0, paint, uniform_gradient_alpha, gradient_row, gradient_alpha);
         if capture {
           entry.rows.push((y as u32, x0 as u32, coverage.len() as u32));
@@ -224,7 +234,7 @@ impl<'a> Alpha8Renderer<'a> {
       let end = y * width + x1;
       if let (Some(target), Some(source)) = (target.get_mut(start..end), source.get(start..end)) {
         composite_over(target, source, opacity);
-        mark_row_bounds(&mut dirty_rows, y, x0, x1);
+        mark(&mut dirty_rows, &mut self.drawn, y, x0, x1);
       }
     }
   }
@@ -234,13 +244,15 @@ impl<'a> Alpha8Renderer<'a> {
     self.row_bounds_pool.push(rows);
   }
 
-  pub(super) fn finish(mut self) {
+  /// Gives the buffers back, and the box of what was drawn.
+  pub(super) fn finish(mut self) -> DirtyBox {
     if let Some(mask) = self.mask.take() {
       self.state.put_u8(mask);
     }
     for (surface, rows) in self.surfaces.drain(..).zip(self.surface_rows.drain(..)) {
       self.state.put_surface_u8(surface, self.width, &rows);
     }
+    self.drawn
   }
 }
 

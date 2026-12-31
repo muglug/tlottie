@@ -4,3 +4,4 @@
 pub(crate) mod cpu;
 pub(crate) mod frame;
 pub mod options;
+pub mod rect;

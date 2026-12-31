@@ -332,6 +332,7 @@ fn render_alpha8(inst: &mut Instance, frame: f32, width: u32, height: u32, antia
         antialias: antialias != 0,
         curve_tolerance,
         alpha_only: true,
+        ..RenderOptions::default()
       },
     )
     .is_err()

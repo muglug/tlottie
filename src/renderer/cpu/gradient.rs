@@ -242,7 +242,7 @@ impl Canvas<'_> {
   ) {
     let w = self.w;
     let antialias = self.antialias;
-    let dst_clear = self.dirty.is_empty();
+    let dst_clear = !self.over_content && self.dirty.is_empty();
     // Fastest path: the paint's premultiplied coverage-scaled SOURCE
     // pixels are cached (geometry + LUT + map all repeat) — replay as a
     // pure composite; bit-exact vs blend_gradient_px (same formula).

@@ -6,13 +6,16 @@ pub struct RenderOptions {
   /// Disable this to composite the animation over the existing
   /// premultiplied destination pixels.
   pub clear: bool,
-  /// The destination is the buffer of this renderer's last call, as that call
-  /// left it. Defaults to `false`.
+  /// The destination is the buffer of this renderer's last call. Defaults to
+  /// `false`.
   ///
-  /// Then [`Self::clear`] clears only the rows that call drew on
-  /// ([`crate::CPURenderer::drawn`]) instead of the whole buffer. It still
-  /// clears everything when it can't rely on that: the size is another, the
-  /// last call failed, or it did not clear.
+  /// The host may have changed pixels inside the box that call drew on
+  /// ([`crate::CPURenderer::drawn`]), for instance to convert them in place.
+  /// Everything outside it must still be as that call left it.
+  ///
+  /// Then [`Self::clear`] clears only the rows of that box instead of the whole
+  /// buffer. It still clears everything when it can't rely on that: the size is
+  /// another, the last call failed, or it did not clear.
   pub same_buffer: bool,
   /// Enables analytic edge antialiasing. Defaults to `true`.
   ///

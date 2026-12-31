@@ -231,6 +231,15 @@ impl Rng {
     }
     layers.join(",")
   }
+
+  /// A whole file, 9 frames of 64 by 64.
+  fn file(&mut self) -> String {
+    let (inner, count) = (self.layers(2, false), self.between(1, 5));
+    format!(
+      r#"{{"fr":30,"ip":0,"op":9,"w":64,"h":64,"assets":[{{"id":"inner","layers":[{inner}]}}],"layers":[{}]}}"#,
+      self.layers(count, true)
+    )
+  }
 }
 
 /// Files of every kind of layer, paint, mask and matte, at sizes on both sides
@@ -241,11 +250,7 @@ fn random_files_change_nothing_outside_it() {
   let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
   let mut drawn = 0;
   for case in 0..160 {
-    let (inner, count) = (rng.layers(2, false), rng.between(1, 5));
-    let json = format!(
-      r#"{{"fr":30,"ip":0,"op":9,"w":64,"h":64,"assets":[{{"id":"inner","layers":[{inner}]}}],"layers":[{}]}}"#,
-      rng.layers(count, true)
-    );
+    let json = rng.file();
     let composition = Composition::parse(json.as_bytes(), &Limits::default()).unwrap_or_else(|e| panic!("case {case}: {e:?}\n{json}"));
     let (width, height) = [(24, 40), (64, 64), (200, 130)][case % 3];
     let len = (width * height) as usize;
@@ -273,4 +278,56 @@ fn random_files_change_nothing_outside_it() {
     }
   }
   assert!(drawn > 300, "only {drawn} frames had a box that is neither empty nor all");
+}
+
+/// Noise all over the box, as from a host that converts it in place.
+fn scribble<T>(pixels: &mut [T], drawn: PixelRect, mut noise: impl FnMut() -> T) {
+  for row in pixels.chunks_exact_mut(64).skip(drawn.y as usize).take(drawn.height as usize) {
+    row[drawn.x as usize..(drawn.x + drawn.width) as usize].fill_with(&mut noise);
+  }
+}
+
+/// Moving and still files, and calls that fail before they draw and halfway:
+/// each frame is what a new renderer draws on a new buffer, whatever the host
+/// did inside the last box.
+#[test]
+fn the_host_may_change_the_pixels_in_the_box() {
+  let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+  let still = format!(r#"{{"fr":30,"ip":0,"op":9,"w":64,"h":64,"layers":[{},{}]}}"#, solid("", 20, 9, 30, 12), solid("", 5, 30, 8, 3));
+  // Frame 4 covers everything over and over, until that is too much.
+  let heavy = format!(
+    r#"{{"fr":30,"ip":0,"op":9,"w":64,"h":64,"assets":[{{"id":"all","layers":[{}]}}],"layers":[{},{}]}}"#,
+    vec![solid("", 0, 0, 64, 64); 100].join(","),
+    vec![r#"{"ty":0,"refId":"all","w":64,"h":64,"ip":4,"op":5,"ks":{}}"#; 50].join(","),
+    solid("", 20, 9, 30, 12)
+  );
+  let mut files = vec![still, heavy];
+  files.extend((0..60).map(|_| rng.file()));
+  let (mut stills, mut stopped) = (0, 0);
+  for (case, json) in files.iter().enumerate() {
+    let composition = Composition::parse(json.as_bytes(), &Limits::default()).unwrap_or_else(|e| panic!("case {case}: {e:?}\n{json}"));
+    stills += usize::from(composition.is_static());
+    let new = || CPURenderer::new(composition.clone());
+    let (mut color, mut alpha) = (new(), new());
+    let (mut pixels, mut mask) = (vec![3u32; 64 * 64], vec![3u8; 64 * 64]);
+    for call in 0..14 {
+      let frame = (call % 9) as f32;
+      scribble(&mut pixels, color.drawn(), || rng.below(1 << 32) as u32);
+      scribble(&mut mask, alpha.drawn(), || rng.below(1 << 8) as u8);
+      if call % 5 == 3 {
+        assert!(color.render(frame, &mut pixels[..9], 64, 64, SAME_BUFFER).is_err());
+        assert!(alpha.render_alpha8(frame, &mut mask[..9], 64, 64, SAME_BUFFER).is_err());
+      }
+      let (mut fresh, mut fresh_mask) = (vec![3u32; 64 * 64], vec![3u8; 64 * 64]);
+      let result = color.render(frame, &mut pixels, 64, 64, SAME_BUFFER);
+      assert_eq!(result, new().render(frame, &mut fresh, 64, 64, RenderOptions::default()));
+      let alpha_result = alpha.render_alpha8(frame, &mut mask, 64, 64, SAME_BUFFER);
+      assert_eq!(alpha_result, new().render_alpha8(frame, &mut fresh_mask, 64, 64, RenderOptions::default()));
+      // What a failed call leaves is no picture.
+      stopped += usize::from(result.is_err());
+      assert!(result.is_err() || pixels == fresh, "case {case}, call {call}: {json}");
+      assert!(alpha_result.is_err() || mask == fresh_mask, "alpha, case {case}, call {call}: {json}");
+    }
+  }
+  assert!(stills > 0 && stopped > 0, "{stills} still files, {stopped} frames stopped");
 }

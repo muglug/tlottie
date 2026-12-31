@@ -108,3 +108,21 @@ fn capture_capacity_hint_matches_incremental_growth() {
   });
   assert_eq!(expected, (rows.capacity(), data.capacity()));
 }
+
+#[test]
+fn edges_past_the_right_side_stay_in_their_row() {
+  let mut r = Rasterizer::new(4, 4);
+  // From column 2 to past the last one, as contours are after a translation.
+  let wide = Contour {
+    points: vec![Vec2::new(-1.0, 1.0), Vec2::new(4.5, 1.0), Vec2::new(4.5, 3.0), Vec2::new(-1.0, 3.0)],
+    anchors: Vec::new(),
+    ..Default::default()
+  };
+  r.fill_contours_translated(&[wide], 3.0, 0.0);
+  let mut rows = Vec::new();
+  r.sweep(FillRule::NonZero, true, |y, x0, row| rows.push((y, x0, row.to_vec())));
+  assert_eq!(rows, [(1, 2, vec![255; 2]), (2, 2, vec![255; 2])]);
+  // The next shape starts from nothing.
+  let cells = r.acc.len();
+  assert!(r.acc.get_mut(0..cells).unwrap().iter().all(|&cell| cell == 0.0));
+}

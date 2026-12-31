@@ -235,7 +235,7 @@ impl Rng {
 
 /// Files of every kind of layer, paint, mask and matte, at sizes on both sides
 /// of the renderer's own thresholds, with and without clearing. Each frame is
-/// scanned as it is drawn, and drawn again on the buffer of the one before.
+/// scanned as it is drawn, and is what a new renderer draws on a new buffer.
 #[test]
 fn random_files_change_nothing_outside_it() {
   let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -254,21 +254,19 @@ fn random_files_change_nothing_outside_it() {
       ..SAME_BUFFER
     };
     let whole = RenderOptions { same_buffer: false, ..options };
-    // Two renderers with the same past, one that clears it all each time.
-    let (mut keeps, mut clears) = (CPURenderer::new(composition.clone()), CPURenderer::new(composition.clone()));
-    let (mut keeps_alpha, mut clears_alpha) = (CPURenderer::new(composition.clone()), CPURenderer::new(composition.clone()));
-    let mut over = CPURenderer::new(composition);
+    let new = || CPURenderer::new(composition.clone());
+    let (mut keeps, mut keeps_alpha, mut over) = (new(), new(), new());
     let (mut kept, mut kept_alpha) = (vec![3u32; len], vec![3u8; len]);
     for frame in (0..9).map(|frame| frame as f32) {
       keeps.render(frame, &mut kept, width, height, options).unwrap();
       let area = keeps.drawn().width * keeps.drawn().height;
       drawn += usize::from(area > 0 && area < width * height);
       let mut fresh = vec![3u32; len];
-      clears.render(frame, &mut fresh, width, height, whole).unwrap();
+      new().render(frame, &mut fresh, width, height, whole).unwrap();
       assert!(kept == fresh, "case {case}, frame {frame}: {json}");
       keeps_alpha.render_alpha8(frame, &mut kept_alpha, width, height, options).unwrap();
       let mut fresh_alpha = vec![3u8; len];
-      clears_alpha.render_alpha8(frame, &mut fresh_alpha, width, height, whole).unwrap();
+      new().render_alpha8(frame, &mut fresh_alpha, width, height, whole).unwrap();
       assert!(kept_alpha == fresh_alpha, "alpha, case {case}, frame {frame}: {json}");
       over.render(frame, &mut vec![0x8040_2010; len], width, height, RenderOptions { clear: false, ..options }).unwrap();
       over.render_alpha8(frame, &mut vec![0x80; len], width, height, RenderOptions { clear: false, ..options }).unwrap();

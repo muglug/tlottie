@@ -145,12 +145,11 @@ impl Rasterizer {
         slot.0 = slot.0.min(x0i as u32);
         slot.1 = slot.1.max(x1i as u32);
       }
-      // One slice per row instead of a checked lookup per cell. The
-      // slice is stride+1 long: cell indices reach x1i <= w and the
-      // single-column branch touches x0i+1 <= w+1 — that last slot is
-      // the row's spill / the global slack cell (acc has stride*h+1
-      // entries precisely so this slice always exists).
-      let Some(row) = self.acc.get_mut(linestart..linestart + stride + 1) else {
+      // One slice per row instead of a checked lookup per cell. Cell
+      // indices reach x1i <= w, the row's slack slot. The single-column
+      // branch at x0i == w also asks for w+1: that is the next row's first
+      // pixel, which no sweep of this row clears, so the slice ends before it.
+      let Some(row) = self.acc.get_mut(linestart..linestart + stride) else {
         x = xnext;
         continue;
       };
